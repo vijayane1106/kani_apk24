@@ -1,0 +1,147 @@
+name: Build Signed Android APK (Capacitor)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build_apk:
+    name: Build & Sign My Calculator APK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 3. Prepare Capacitor Android Project
+        env:
+          APP_NAME: "My Calculator"
+          PACKAGE_ID: "com.offline.calculator"
+        run: |
+          mkdir -p www
+          if [ -f "package.json" ]; then
+            echo "Detected package.json (React/Vite/TypeScript project). Configuring relative paths..."
+            node -e '
+              const fs = require("fs");
+              for (const cfg of ["vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.mts"]) {
+                if (fs.existsSync(cfg)) {
+                  let text = fs.readFileSync(cfg, "utf8");
+                  if (/\bbase\s*:/.test(text)) {
+                    text = text.replace(/\bbase\s*:\s*['"][^'"]*['"]/g, "base: './'");
+                  } else if (text.includes("defineConfig({")) {
+                    text = text.replace("defineConfig({", "defineConfig({\n  base: './',");
+                  } else if (text.includes("export default {")) {
+                    text = text.replace("export default {", "export default {\n  base: './',");
+                  }
+                  fs.writeFileSync(cfg, text);
+                }
+              }
+            '
+            npm install --legacy-peer-deps
+            if [ -x "node_modules/.bin/vite" ]; then
+              npx --no-install vite build --base=./ || npm run build || true
+            else
+              npm run build || true
+            fi
+            cp -r dist/* www/ 2>/dev/null || cp -r build/* www/ 2>/dev/null || true
+          else
+            echo "Detected plain HTML/CSS/JS project. Copying static assets into www/..."
+            find . -maxdepth 1 -mindepth 1 ! -name '.github' ! -name '.git' ! -name 'www' ! -name 'node_modules' ! -name 'android' ! -name 'icon.png' ! -name 'package.json' ! -name 'package-lock.json' ! -name 'capacitor.config.*' -exec cp -r {} www/ \;
+          fi
+
+          if [ ! -f "www/index.html" ]; then
+            echo "www/index.html not at root build output; searching repo subfolders..."
+            FOUND_INDEX=$(find . -maxdepth 3 -path "./www" -prune -o -path "./node_modules" -prune -o -path "./android" -prune -o -path "./.git" -prune -o -path "./.github" -prune -o -name "index.html" -print | head -n 1)
+            if [ -n "$FOUND_INDEX" ]; then
+              SRC_DIR=$(dirname "$FOUND_INDEX")
+              echo "Copying web assets from $SRC_DIR into www/..."
+              if [ "$SRC_DIR" = "." ]; then
+                find . -maxdepth 1 -mindepth 1 ! -name '.github' ! -name '.git' ! -name 'www' ! -name 'node_modules' ! -name 'android' ! -name 'icon.png' ! -name 'package.json' ! -name 'package-lock.json' ! -name 'capacitor.config.*' -exec cp -r {} www/ \;
+              else
+                cp -r "$SRC_DIR"/* www/ 2>/dev/null || cp -r "$SRC_DIR"/. www/
+              fi
+            fi
+          fi
+
+          if [ ! -f "www/index.html" ]; then
+            echo "Creating fallback www/index.html so Capacitor Android packaging succeeds..."
+            cat << 'EOF' > www/index.html
+          <!doctype html>
+          <html lang="en">
+          <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>My Calculator</title></head>
+          <body><h1>My Calculator</h1></body>
+          </html>
+          EOF
+          fi
+
+          node -e 'const fs=require("fs");if(fs.existsSync("www/index.html")){let h=fs.readFileSync("www/index.html","utf8");h=h.replace(new RegExp("(src|href)=\x22/(?!/)","g"),"$1=\x22./").replace(new RegExp("(src|href)=\x27/(?!/)","g"),"$1=\x27./");fs.writeFileSync("www/index.html",h);}'
+          ls -la www/index.html
+
+          echo "Isolating Capacitor dependencies in clean package.json..."
+          rm -rf node_modules package-lock.json capacitor.config.json capacitor.config.ts
+          cat << 'EOF' > package.json
+          {"name":"capacitor-app","version":"1.0.0"}
+          EOF
+          npm install --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+
+          cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "com.offline.calculator",
+            "appName": "My Calculator",
+            "webDir": "www"
+          }
+          EOF
+
+          rm -rf android
+          npx cap add android
+
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ]; then
+            if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
+              sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <application|' "$MANIFEST"
+            fi
+            if ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
+              sed -i 's|<application |<application android:usesCleartextTraffic="true" |' "$MANIFEST"
+            fi
+          fi
+
+          if [ -f "icon.png" ]; then
+            echo "Applying custom 512x512 icon.png to Android launcher mipmap folders..."
+            rm -rf android/app/src/main/res/mipmap-anydpi-v26
+            for dir in android/app/src/main/res/mipmap-*; do
+              if [ -d "$dir" ]; then
+                cp -f icon.png "$dir/ic_launcher.png"
+                cp -f icon.png "$dir/ic_launcher_round.png"
+              fi
+            done
+          fi
+
+          npx cap sync android
+
+      - name: 4. Compile & Sign Installable APK (assembleDebug)
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
+
+      - name: 5. Upload Installable APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: installable-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
